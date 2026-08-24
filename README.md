@@ -1,26 +1,22 @@
 # T440p Hardware Integrity
 
-Prosty hardware integrity / tamper checker dla Linuxa, napisany pierwotnie pod **Lenovo ThinkPad T440p**.
+Hardware integrity / tamper checker dla Linuxa, przygotowany pod **Lenovo ThinkPad T440p**.
 
-Program zapisuje zaufany stan sprzętu jako `baseline`, a następnie porównuje z nim konfigurację przy kolejnych uruchomieniach systemu.
+Program zapisuje zaufaną konfigurację sprzętową jako `baseline`, a następnie może porównywać z nią aktualny sprzęt. Przy starcie systemu kontrolę wykonuje usługa systemd.
 
-Jeżeli wykryje zmianę sprzętu:
+Jeżeli wykryta zostanie zmiana sprzętu, checker:
 
-- `check` zwraca błąd,
-- wypisuje dokładnie, co się zmieniło,
-- tworzy flagę `/run/t440p-integrity-failed`,
-- usługa systemd raportuje problem podczas bootowania,
-- opcjonalny hook Bash wyświetla duży alert przy otwieraniu terminala.
+- pokazuje dokładne różnice,
+- zapisuje flagę `/run/t440p-integrity-failed`,
+- kończy sprawdzanie kodem błędu,
+- zapisuje wynik usługi w journalu,
+- powoduje wyświetlenie alertu przy uruchomieniu nowej sesji Bash, jeśli instalator dodał shell hook.
 
-Projekt powstał głównie do wykrywania fizycznych zmian sprzętu — np. wyjęcia lub podmiany RAM-u, dysku, Wi-Fi czy innych monitorowanych urządzeń.
-
----
-
-## Co monitoruje
+## Co jest sprawdzane
 
 ### CPU
 
-Zapisywane są:
+Zapisywane są dane zwracane przez `lscpu`:
 
 - architektura,
 - Vendor ID,
@@ -30,147 +26,105 @@ Zapisywane są:
 - liczba wątków na rdzeń,
 - liczba socketów.
 
-Przykład:
-
-```json
-{
-  "Architecture": "x86_64",
-  "CPU(s)": "8",
-  "Vendor ID": "GenuineIntel",
-  "Model name": "Intel(R) Core(TM) i7-4800MQ CPU @ 2.70GHz",
-  "Thread(s) per core": "2",
-  "Core(s) per socket": "4",
-  "Socket(s)": "1"
-}
-```
-
-Output narzędzi jest wymuszany przez `LC_ALL=C`, więc checker nie zależy od języka systemu.
-
----
+Checker wymusza `LC_ALL=C`, dzięki czemu parsowanie danych nie zależy od języka systemu.
 
 ### RAM
 
-Dla każdego zainstalowanego modułu zapisywane są m.in.:
+Dane o modułach RAM są pobierane przez `dmidecode`.
+
+Zapisywane są:
 
 - pojemność,
-- slot / locator,
-- bank,
-- typ pamięci,
+- locator,
+- bank locator,
+- typ,
 - prędkość,
 - producent,
 - numer seryjny,
 - part number,
-- skonfigurowana prędkość pamięci.
+- configured memory speed.
 
-Dane pochodzą z SMBIOS przez `dmidecode`.
+Lista modułów jest sortowana przed utworzeniem fingerprintu.
 
-Checker wykrywa m.in.:
-
-- wyjęcie modułu,
-- dodanie modułu,
-- zamianę modułu,
-- zmianę pojemności,
-- zmianę danych identyfikacyjnych DIMM-a.
-
----
+Dzięki temu checker może wykryć m.in. wyjęcie, dodanie lub zmianę modułu RAM.
 
 ### Dyski
 
-Dla dysków wewnętrznych zapisywane są:
+Dla wykrytych wewnętrznych dysków zapisywane są:
 
 - model,
 - numer seryjny,
-- rozmiar.
+- rozmiar w bajtach.
 
-Celowo ignorowane są:
+Checker pomija:
 
 - `zram`,
-- dyski USB,
-- pendrive'y,
+- urządzenia inne niż `TYPE=disk`,
+- dyski z transportem USB,
 - urządzenia oznaczone jako removable,
 - urządzenia oznaczone jako hotplug.
 
-Dzięki temu podpięcie pendrive'a nie wywołuje:
+Lista jest sortowana po numerze seryjnym, modelu i rozmiarze, więc zmiana kolejności `/dev/sda`, `/dev/sdb` itd. nie powinna sama powodować alarmu.
 
-```text
-⚠ HARDWARE INTEGRITY FAILURE
-```
+### System / płyta główna / BIOS / EC
 
----
-
-### System / płyta / BIOS
-
-Checker zbiera z DMI:
+Z DMI/sysfs pobierane są:
 
 - product name,
 - product version,
 - product UUID,
 - product serial,
-- producenta płyty,
-- model płyty,
-- wersję płyty,
-- serial płyty,
-- producenta BIOS-u,
-- wersję BIOS-u,
-- datę BIOS-u.
+- board vendor,
+- board name,
+- board version,
+- board serial,
+- BIOS vendor,
+- BIOS version,
+- BIOS date.
 
-Na ThinkPadach dodatkowo próbuje zapisać wersję BIOS/EC raportowaną przez `thinkpad_acpi`.
+Na ThinkPadzie checker próbuje dodatkowo odczytać z `dmesg` wersję BIOS-u i EC raportowaną przez `thinkpad_acpi`.
 
----
+Brak dostępu do tej informacji nie powoduje przerwania całego zbierania danych — pole `thinkpad_bios_ec` otrzyma wtedy wartość `null`.
 
 ### PCI
 
-Monitorowane są wybrane klasy urządzeń:
+Monitorowane są urządzenia PCI należące do klas:
 
-- GPU,
-- Ethernet,
-- Wi-Fi / kontrolery sieciowe,
-- audio.
+- `0200` — Ethernet,
+- `0280` — kontrolery sieciowe / Wi-Fi,
+- `0300` — VGA,
+- `0302` — kontrolery 3D,
+- `0403` — audio.
 
-Fingerprint PCI używa numerycznych hardware ID:
+Fingerprint zawiera:
 
-```json
-{
-  "slot": "0000:03:00.0",
-  "class": "0280",
-  "vendor": "8086",
-  "device": "088f",
-  "revision": "24"
-}
-```
+- slot,
+- class ID,
+- vendor ID,
+- device ID,
+- revision.
 
-Checker **nie zapisuje**:
+Checker korzysta z numerycznych danych `lspci -D -n`. Nie zapisuje nazw z `pci.ids`, aktualnego sterownika ani listy modułów kernela.
 
-- `Kernel driver in use`,
-- `Kernel modules`,
-- opisowych nazw z `pci.ids`.
+## Wymagania
 
-Dzięki temu aktualizacja kernela lub sterownika nie powinna sama powodować zmiany fingerprintu sprzętu.
-
----
-
-# Wymagania
-
-Wymagane są:
+Potrzebne są:
 
 - Linux,
 - Python 3,
 - systemd,
 - `dmidecode`,
-- `util-linux`,
-- `pciutils`.
+- `lscpu`,
+- `lsblk`,
+- `lspci`.
 
-Bash jest potrzebny do opcjonalnego alertu przy otwieraniu terminala.
-
-## Arch Linux
+Na Arch Linux wymagane narzędzia można zainstalować poleceniem:
 
 ```bash
 sudo pacman -S dmidecode pciutils util-linux
 ```
 
----
-
-# Instalacja
+## Instalacja
 
 Nadaj instalatorowi prawa wykonywania:
 
@@ -178,13 +132,13 @@ Nadaj instalatorowi prawa wykonywania:
 chmod +x install.sh
 ```
 
-Następnie:
+Uruchom:
 
 ```bash
 sudo ./install.sh
 ```
 
-Instalator kopiuje pliki do:
+Instalator sprawdza obecność wymaganych poleceń, a następnie instaluje:
 
 ```text
 /usr/local/bin/t440p-integrity
@@ -192,136 +146,153 @@ Instalator kopiuje pliki do:
 /etc/systemd/system/t440p-integrity.service
 ```
 
-oraz włącza:
+Tworzy również:
 
 ```text
-t440p-integrity.service
+/var/lib/t440p-integrity/
 ```
 
-Jeżeli instalator został uruchomiony przez `sudo` z konta zwykłego użytkownika, dodaje również hook alertu do jego:
+i ustawia dla tego katalogu uprawnienia `0700`.
+
+Usługa `t440p-integrity.service` zostaje włączona przez:
 
 ```text
-~/.bashrc
+systemctl enable t440p-integrity.service
 ```
 
----
+Instalator wykonuje również `systemctl daemon-reload`.
 
-# Pierwsze uruchomienie
+Jeżeli instalator został uruchomiony przez `sudo` z konta zwykłego użytkownika, dodaje do jego `~/.bashrc` hook uruchamiający:
 
-Po instalacji zapisz aktualny, zaufany sprzęt:
+```text
+/usr/local/bin/t440p-integrity-shell-alert
+```
+
+## Pierwsze uruchomienie
+
+Po instalacji zapisz aktualną, zaufaną konfigurację:
 
 ```bash
 sudo t440p-integrity enroll
 ```
 
-Następnie sprawdź integralność:
+Następnie sprawdź ją:
 
 ```bash
 sudo t440p-integrity check
 ```
 
-Prawidłowy wynik:
+Przy zgodnej konfiguracji otrzymasz:
 
 ```text
 ✓ Hardware integrity OK
 SHA256: ...
 ```
 
----
+## Komendy
 
-# Komendy
-
-## Zapis baseline
+### `enroll`
 
 ```bash
 sudo t440p-integrity enroll
 ```
 
-Dostępny jest również alias:
+Zapisuje aktualny sprzęt jako nowy baseline.
+
+Działa również alias:
 
 ```bash
 sudo t440p-integrity enrol
 ```
 
-Tak, wersja z jednym `l` też działa.
+Przed zapisaniem checker sprawdza, czy snapshot zawiera podstawowe dane CPU, RAM-u, dysków oraz wymagane informacje DMI.
 
-`enroll`:
+Po poprawnym zapisaniu baseline poprzednia flaga alarmowa jest usuwana.
 
-1. zbiera aktualny fingerprint,
-2. sprawdza, czy snapshot jest kompletny,
-3. zapisuje baseline atomowo,
-4. ustawia bezpieczne uprawnienia,
-5. usuwa starą flagę alarmową.
-
----
-
-## Sprawdzenie sprzętu
+### `check`
 
 ```bash
 sudo t440p-integrity check
 ```
 
-Jeżeli coś się zmieniło:
+Porównuje aktualny sprzęt z zapisanym baseline.
+
+Jeżeli konfiguracja jest zgodna:
+
+```text
+✓ Hardware integrity OK
+SHA256: ...
+```
+
+Jeżeli sprzęt się różni:
 
 ```text
 ⚠ HARDWARE INTEGRITY FAILURE
 
 - ram[1]: oczekiwano {...}
+
+Baseline SHA256: ...
+Current  SHA256: ...
 ```
 
-Program pokazuje konkretne różnice pomiędzy baseline a aktualnym sprzętem.
+Wyświetlane są konkretne różnice między baseline a aktualnym snapshotem.
 
----
-
-## Aktualny fingerprint
+### `show`
 
 ```bash
 sudo t440p-integrity show
 ```
 
----
+Pokazuje aktualny snapshot sprzętu w JSON.
 
-## Zapisany baseline
+### `baseline`
 
 ```bash
 sudo t440p-integrity baseline
 ```
 
----
+Pokazuje zapisany baseline w JSON.
 
-# Automatyczna kontrola przy bootowaniu
+Wszystkie komendy programu wymagają uruchomienia jako root.
 
-Instalator aktywuje usługę:
+## Automatyczne sprawdzanie przy starcie
+
+Unit systemd zawiera:
+
+```ini
+After=local-fs.target
+Before=display-manager.service
+```
+
+oraz uruchamia:
 
 ```text
-t440p-integrity.service
+/usr/local/bin/t440p-integrity check
 ```
+
+Usługa jest typu `oneshot`, zapisuje stdout/stderr do journala i jest przypięta do `multi-user.target`.
 
 Status:
 
 ```bash
-systemctl status t440p-integrity
+systemctl status t440p-integrity.service
 ```
 
-Logi z aktualnego bootu:
+Logi z aktualnego uruchomienia systemu:
 
 ```bash
 journalctl -u t440p-integrity -b
 ```
 
-Usługa jest ustawiona tak, aby checker uruchamiał się przed display managerem.
+## Alert w terminalu
 
----
-
-# Alert w terminalu
-
-Po wykryciu zmiany sprzętu tworzony jest plik:
+Jeżeli `check` wykryje zmianę sprzętu albo błąd uniemożliwiający poprawne sprawdzenie, tworzony jest:
 
 ```text
 /run/t440p-integrity-failed
 ```
 
-Jeżeli aktywny jest shell hook, nowy terminal Bash pokaże:
+Shell hook sprawdza obecność tego pliku. Jeśli istnieje, przy uruchomieniu nowej sesji Bash pokazuje:
 
 ```text
 ╔══════════════════════════════════════════════════════╗
@@ -333,143 +304,67 @@ Sprawdź szczegóły:
   journalctl -u t440p-integrity -b
 ```
 
-Po poprawnym:
+Flaga jest usuwana po:
 
-```bash
-sudo t440p-integrity check
-```
+- poprawnym `sudo t440p-integrity check`,
+- świadomym zapisaniu nowego baseline przez `sudo t440p-integrity enroll`.
 
-flaga znika automatycznie.
+## Baseline
 
-Świadome wykonanie:
-
-```bash
-sudo t440p-integrity enroll
-```
-
-również usuwa poprzedni alert.
-
----
-
-# Baseline
-
-Baseline znajduje się w:
+Baseline jest przechowywany lokalnie w:
 
 ```text
 /var/lib/t440p-integrity/baseline.json
 ```
 
-Uprawnienia:
+Katalog `/var/lib/t440p-integrity` ma uprawnienia `0700`, a podczas zapisu plik tymczasowy baseline otrzymuje `0600`.
 
-```text
-/var/lib/t440p-integrity/       0700
-baseline.json                   0600
-```
+Baseline jest zapisywany przez plik tymczasowy, a następnie podmieniany przez `os.replace()`.
 
-Baseline **nigdy nie aktualizuje się automatycznie**.
-
-Zmiana zaufanej konfiguracji wymaga ręcznego:
+Program nie aktualizuje baseline automatycznie. Zmiana zaufanej konfiguracji wymaga ręcznego:
 
 ```bash
 sudo t440p-integrity enroll
 ```
 
----
+Baseline zawiera dane identyfikujące konfigurację sprzętową komputera, m.in. UUID systemu oraz numery seryjne części sprzętu. Nie jest częścią repozytorium — każdy komputer tworzy własny baseline podczas `enroll`.
 
-# ⚠ Nie wrzucaj baseline do repo
+## Walidacja snapshotu
 
-`baseline.json` może zawierać:
+`enroll` odmówi zapisania baseline, jeżeli snapshot nie zawiera wymaganych danych.
 
-- UUID komputera,
-- serial komputera,
-- serial płyty głównej,
-- seriale dysków,
-- informacje identyfikacyjne RAM-u.
+Sprawdzane są m.in.:
 
-Dlatego:
+- obecność danych CPU,
+- obecność co najmniej jednego modułu RAM,
+- obecność co najmniej jednego wewnętrznego dysku,
+- `product_name`,
+- `product_uuid`,
+- pola `Size` i `Locator` każdego wykrytego modułu RAM.
 
-```text
-/var/lib/t440p-integrity/baseline.json
-```
-
-**nie powinien być publikowany w repozytorium.**
-
-Każdy komputer ma wygenerować własny baseline:
-
-```bash
-sudo t440p-integrity enroll
-```
-
----
-
-# Kody wyjścia
+Ta sama walidacja jest wykonywana podczas `check`. Jeżeli aktualnego sprzętu nie uda się poprawnie zebrać, checker zgłasza:
 
 ```text
-0  integralność OK
-1  wykryto zmianę sprzętu
-2  błąd checkera / niekompletny snapshot
+⚠ HARDWARE INTEGRITY CHECK ERROR
 ```
 
-Dzięki temu program nadaje się również do użycia w innych skryptach i usługach systemowych.
+zamiast traktować niekompletny snapshot jak zwykłą zmianę sprzętu.
 
----
-
-# Co checker celowo ignoruje
-
-Program nie fingerprintuje danych, które normalnie zmieniają się podczas pracy systemu.
-
-Nie monitoruje np.:
-
-- poziomu naładowania baterii,
-- aktualnej pojemności baterii,
-- `zram`,
-- dysków USB,
-- pendrive'ów,
-- aktualnie załadowanych sterowników,
-- dynamicznych taktowań CPU,
-- temperatur,
-- zużycia RAM-u,
-- runtime'owych parametrów kernela.
-
-Celem jest wykrywanie **fizycznej zmiany sprzętu**, a nie normalnych zmian systemu.
-
----
-
-# Walidacja baseline
-
-`enroll` nie zapisze baseline, jeżeli podstawowe dane są niekompletne.
-
-Przykładowo pusty:
-
-```json
-"cpu": {}
-```
-
-nie powinien zostać zaakceptowany jako prawidłowy fingerprint.
-
-Baseline jest dodatkowo zapisywany przez plik tymczasowy i atomowe `os.replace()`, dzięki czemu przerwane zapisywanie nie powinno pozostawić połowy JSON-a.
-
----
-
-# Ograniczenia bezpieczeństwa
-
-To jest **tamper/integrity checker**, a nie TPM ani pełny root-of-trust.
-
-Nie chroni przed atakującym, który ma pełny dostęp `root` i może dowolnie modyfikować:
+## Kody wyjścia
 
 ```text
-/usr/local/bin/t440p-integrity
-/etc/systemd/system/t440p-integrity.service
-/var/lib/t440p-integrity/baseline.json
+0  operacja zakończona poprawnie / integralność OK
+1  wykryto różnicę względem baseline
+2  błąd programu, brak wymaganych danych, brak baseline lub niepoprawne użycie wymagające roota
 ```
 
-Projekt jest przeznaczony głównie do wykrywania nieautoryzowanych **fizycznych zmian hardware'u**.
+## Ograniczenia bezpieczeństwa
 
-Może być dodatkowo używany razem z fizycznymi plombami/tamper seals na obudowie.
+T440p Hardware Integrity jest narzędziem do wykrywania zmian konfiguracji sprzętowej. Nie jest sprzętowym root-of-trust ani zamiennikiem TPM.
 
----
+Osoba posiadająca pełny dostęp `root` może zmodyfikować program, usługę systemd albo zapisany baseline, więc checker nie zapewnia ochrony przed atakującym mającym pełną kontrolę nad systemem operacyjnym.
 
-# Struktura repozytorium
+## Struktura repozytorium
 
 ```text
 t440p-integrity/
@@ -477,57 +372,36 @@ t440p-integrity/
 ├── t440p-integrity-shell-alert
 ├── t440p-integrity.service
 ├── install.sh
-└── README.md
+├── README.md
+└── LICENSE
 ```
 
----
+## Szybki test
 
-# Test przed publikacją
-
-Sprawdzenie składni Pythona:
+Sprawdzenie składni:
 
 ```bash
 python3 -m py_compile t440p-integrity
-```
-
-Sprawdzenie skryptów Bash:
-
-```bash
 bash -n install.sh
 bash -n t440p-integrity-shell-alert
-```
-
-Sprawdzenie usługi systemd:
-
-```bash
 systemd-analyze verify t440p-integrity.service
 ```
 
-Test funkcjonalny:
+Test programu:
 
 ```bash
 sudo t440p-integrity enroll
 sudo t440p-integrity check
 ```
 
-Powinno zakończyć się:
+Przy niezmienionej konfiguracji wynik powinien zawierać:
 
 ```text
 ✓ Hardware integrity OK
 ```
 
-Po fizycznej zmianie monitorowanego sprzętu `check` powinien zwrócić:
+## Licencja
 
-```text
-⚠ HARDWARE INTEGRITY FAILURE
-```
+Projekt jest udostępniany na licencji **SpecialMartinek Attribution License**.
 
----
-
-# License
-
-Licensed under the **SpecialMartinek Attribution License**.
-
-See [`LICENSE`](LICENSE) for the full license text.
-
-Public distributions and substantial derivative works are subject to the attribution requirements described in the license.
+Pełny tekst licencji znajduje się w pliku [`LICENSE`](LICENSE).
