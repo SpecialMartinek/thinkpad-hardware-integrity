@@ -1,0 +1,1009 @@
+#!/usr/bin/env python3
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+BASE_DIR = Path("/var/lib/t440p-integrity")
+BASELINE_FILE = BASE_DIR / "baseline.json"
+ALERT_FILE = Path("/run/t440p-integrity-failed")
+
+
+class IntegrityError(Exception):
+    pass
+
+
+# ============================================================
+# PODSTAWOWE FUNKCJE
+# ============================================================
+
+def command_env():
+    env = os.environ.copy()
+
+    # Wszystkie parsery dostają angielski, przewidywalny output.
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env["LANGUAGE"] = "C"
+
+    return env
+
+
+def run(cmd):
+    try:
+        return subprocess.check_output(
+            cmd,
+            text=True,
+            stderr=subprocess.PIPE,
+            env=command_env(),
+        ).strip()
+
+    except FileNotFoundError:
+        raise IntegrityError(
+            f"Nie znaleziono programu: {cmd[0]}"
+        )
+
+    except subprocess.CalledProcessError as exc:
+        stderr = (
+            exc.stderr.strip()
+            if exc.stderr
+            else "brak szczegółów"
+        )
+
+        raise IntegrityError(
+            f"Polecenie {' '.join(cmd)} zakończyło się błędem "
+            f"{exc.returncode}: {stderr}"
+        )
+
+
+def lines(cmd):
+    text = run(cmd)
+
+    if not text:
+        return []
+
+    return text.splitlines()
+
+
+def read_sysfs(path):
+    try:
+        return Path(path).read_text(
+            encoding="utf-8"
+        ).strip()
+
+    except Exception:
+        return None
+
+
+def require_root():
+    if os.geteuid() != 0:
+        print(
+            "Uruchom jako root.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+# ============================================================
+# ALERT
+# ============================================================
+
+def set_alert(message):
+    try:
+        ALERT_FILE.write_text(
+            message.rstrip() + "\n",
+            encoding="utf-8",
+        )
+
+        os.chmod(
+            ALERT_FILE,
+            0o644,
+        )
+
+    except Exception:
+        pass
+
+
+def clear_alert():
+    try:
+        ALERT_FILE.unlink(
+            missing_ok=True
+        )
+
+    except Exception:
+        pass
+
+
+# ============================================================
+# CPU
+# ============================================================
+
+def collect_cpu():
+    wanted = {
+        "Architecture",
+        "Vendor ID",
+        "Model name",
+        "CPU(s)",
+        "Core(s) per socket",
+        "Thread(s) per core",
+        "Socket(s)",
+    }
+
+    result = {}
+
+    for line in lines(["lscpu"]):
+        if ":" not in line:
+            continue
+
+        key, value = line.split(":", 1)
+
+        key = key.strip()
+        value = value.strip()
+
+        if key in wanted:
+            result[key] = value
+
+    return result
+
+
+# ============================================================
+# RAM
+# ============================================================
+
+def collect_ram():
+    text = run([
+        "dmidecode",
+        "-t",
+        "memory",
+    ])
+
+    wanted = {
+        "Size",
+        "Locator",
+        "Bank Locator",
+        "Type",
+        "Speed",
+        "Manufacturer",
+        "Serial Number",
+        "Part Number",
+        "Configured Memory Speed",
+    }
+
+    devices = []
+    current = None
+
+    for raw in text.splitlines():
+        line = raw.strip()
+
+        if line == "Memory Device":
+
+            if (
+                current
+                and current.get("Size")
+                and current["Size"] != "No Module Installed"
+            ):
+                devices.append(current)
+
+            current = {}
+            continue
+
+        if current is None:
+            continue
+
+        if ":" not in line:
+            continue
+
+        key, value = line.split(":", 1)
+
+        key = key.strip()
+        value = value.strip()
+
+        if key in wanted:
+            current[key] = value
+
+    if (
+        current
+        and current.get("Size")
+        and current["Size"] != "No Module Installed"
+    ):
+        devices.append(current)
+
+    devices.sort(
+        key=lambda x: (
+            x.get("Locator", ""),
+            x.get("Bank Locator", ""),
+            x.get("Serial Number", ""),
+        )
+    )
+
+    return devices
+
+
+# ============================================================
+# DYSKI
+# ============================================================
+
+def boolish(value):
+    return str(value).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def collect_disks():
+    raw = run([
+        "lsblk",
+        "-J",
+        "-d",
+        "-b",
+        "-o",
+        "NAME,MODEL,SERIAL,SIZE,TYPE,TRAN,RM,HOTPLUG",
+    ])
+
+    data = json.loads(raw)
+
+    disks = []
+
+    for disk in data.get("blockdevices", []):
+        name = disk.get("name") or ""
+        dtype = disk.get("type")
+        transport = (
+            disk.get("tran") or ""
+        ).lower()
+
+        if dtype != "disk":
+            continue
+
+        # zram = RAM, nie fizyczny dysk.
+        if name.startswith("zram"):
+            continue
+
+        # Dyski USB / pendrive'y nie należą do
+        # integralności wnętrza laptopa.
+        if transport == "usb":
+            continue
+
+        if boolish(disk.get("rm")):
+            continue
+
+        if boolish(disk.get("hotplug")):
+            continue
+
+        disks.append({
+            "model":
+                (disk.get("model") or "").strip(),
+
+            "serial":
+                (disk.get("serial") or "").strip(),
+
+            "size_bytes":
+                disk.get("size"),
+        })
+
+    # /dev/sda i /dev/sdb mogą się zamienić kolejnością.
+    # Serial/model są stabilniejsze.
+    disks.sort(
+        key=lambda x: (
+            x["serial"],
+            x["model"],
+            str(x["size_bytes"]),
+        )
+    )
+
+    return disks
+
+
+# ============================================================
+# LAPTOP / PŁYTA / BIOS / EC
+# ============================================================
+
+def collect_system():
+    result = {
+        "product_name":
+            read_sysfs(
+                "/sys/class/dmi/id/product_name"
+            ),
+
+        "product_version":
+            read_sysfs(
+                "/sys/class/dmi/id/product_version"
+            ),
+
+        "product_uuid":
+            read_sysfs(
+                "/sys/class/dmi/id/product_uuid"
+            ),
+
+        "product_serial":
+            read_sysfs(
+                "/sys/class/dmi/id/product_serial"
+            ),
+
+        "board_vendor":
+            read_sysfs(
+                "/sys/class/dmi/id/board_vendor"
+            ),
+
+        "board_name":
+            read_sysfs(
+                "/sys/class/dmi/id/board_name"
+            ),
+
+        "board_version":
+            read_sysfs(
+                "/sys/class/dmi/id/board_version"
+            ),
+
+        "board_serial":
+            read_sysfs(
+                "/sys/class/dmi/id/board_serial"
+            ),
+
+        "bios_vendor":
+            read_sysfs(
+                "/sys/class/dmi/id/bios_vendor"
+            ),
+
+        "bios_version":
+            read_sysfs(
+                "/sys/class/dmi/id/bios_version"
+            ),
+
+        "bios_date":
+            read_sysfs(
+                "/sys/class/dmi/id/bios_date"
+            ),
+    }
+
+    # EC ThinkPada.
+    #
+    # Nie traktujemy błędu dmesg jako krytycznego,
+    # bo niektóre systemy blokują odczyt.
+    try:
+        dmesg = run(["dmesg"])
+
+        result["thinkpad_bios_ec"] = None
+
+        for line in dmesg.splitlines():
+
+            if (
+                "thinkpad_acpi:" in line
+                and "ThinkPad BIOS" in line
+                and ", EC " in line
+            ):
+                result["thinkpad_bios_ec"] = (
+                    line
+                    .split("thinkpad_acpi:", 1)[1]
+                    .strip()
+                )
+
+                break
+
+    except IntegrityError:
+        result["thinkpad_bios_ec"] = None
+
+    return result
+
+
+# ============================================================
+# PCI
+# ============================================================
+
+def collect_pci():
+    """
+    Bierzemy wyłącznie NUMERYCZNE ID sprzętu.
+
+    Nie zapisujemy:
+    - Kernel driver in use
+    - Kernel modules
+    - nazw z pci.ids
+
+    Dzięki temu aktualizacja kernela albo pci.ids
+    nie powinna wywołać fałszywego alarmu.
+    """
+
+    interesting_classes = {
+        "0200",  # Ethernet
+        "0280",  # Network controller / Wi-Fi
+        "0300",  # VGA
+        "0302",  # 3D controller
+        "0403",  # Audio
+    }
+
+    result = []
+
+    pattern = re.compile(
+        r"^(\S+)\s+"
+        r"([0-9a-fA-F]{4}):\s+"
+        r"([0-9a-fA-F]{4}):"
+        r"([0-9a-fA-F]{4})"
+        r"(?:\s+\(rev\s+([0-9a-fA-F]{2})\))?"
+    )
+
+    for line in lines([
+        "lspci",
+        "-D",
+        "-n",
+    ]):
+        match = pattern.match(line)
+
+        if not match:
+            continue
+
+        (
+            slot,
+            class_id,
+            vendor_id,
+            device_id,
+            revision,
+        ) = match.groups()
+
+        class_id = class_id.lower()
+
+        if class_id not in interesting_classes:
+            continue
+
+        result.append({
+            "slot": slot.lower(),
+            "class": class_id,
+            "vendor": vendor_id.lower(),
+            "device": device_id.lower(),
+            "revision":
+                revision.lower()
+                if revision
+                else None,
+        })
+
+    result.sort(
+        key=lambda x: (
+            x["slot"],
+            x["class"],
+            x["vendor"],
+            x["device"],
+        )
+    )
+
+    return result
+
+
+# ============================================================
+# ZBIERANIE SNAPSHOTA
+# ============================================================
+
+def collect():
+    data = {
+        "cpu": collect_cpu(),
+        "ram": collect_ram(),
+        "disks": collect_disks(),
+        "system": collect_system(),
+        "pci": collect_pci(),
+    }
+
+    raw = json.dumps(
+        data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    data["sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+
+    return data
+
+
+# ============================================================
+# WALIDACJA
+# ============================================================
+
+def validate_snapshot(data):
+    errors = []
+
+    if not data.get("cpu"):
+        errors.append(
+            "Nie udało się zebrać danych CPU."
+        )
+
+    if not data.get("ram"):
+        errors.append(
+            "Nie wykryto żadnego modułu RAM."
+        )
+
+    if not data.get("disks"):
+        errors.append(
+            "Nie wykryto żadnego wewnętrznego dysku."
+        )
+
+    system = data.get("system") or {}
+
+    if not system.get("product_name"):
+        errors.append(
+            "Brak DMI product_name."
+        )
+
+    if not system.get("product_uuid"):
+        errors.append(
+            "Brak DMI product_uuid."
+        )
+
+    for index, dimm in enumerate(
+        data.get("ram", [])
+    ):
+        if not dimm.get("Size"):
+            errors.append(
+                f"RAM[{index}] nie ma pola Size."
+            )
+
+        if not dimm.get("Locator"):
+            errors.append(
+                f"RAM[{index}] nie ma Locator."
+            )
+
+    return errors
+
+
+# ============================================================
+# PORÓWNYWANIE
+# ============================================================
+
+def compare(
+    expected,
+    current,
+    prefix="",
+):
+    diffs = []
+
+    if (
+        isinstance(expected, dict)
+        and isinstance(current, dict)
+    ):
+        keys = sorted(
+            set(expected)
+            | set(current)
+        )
+
+        for key in keys:
+
+            if key == "sha256":
+                continue
+
+            path = (
+                f"{prefix}.{key}"
+                if prefix
+                else key
+            )
+
+            if key not in expected:
+
+                diffs.append(
+                    f"+ {path}: "
+                    f"{current[key]!r}"
+                )
+
+            elif key not in current:
+
+                diffs.append(
+                    f"- {path}: "
+                    f"oczekiwano "
+                    f"{expected[key]!r}"
+                )
+
+            else:
+
+                diffs.extend(
+                    compare(
+                        expected[key],
+                        current[key],
+                        path,
+                    )
+                )
+
+        return diffs
+
+    if (
+        isinstance(expected, list)
+        and isinstance(current, list)
+    ):
+        count = max(
+            len(expected),
+            len(current),
+        )
+
+        for index in range(count):
+
+            path = (
+                f"{prefix}[{index}]"
+            )
+
+            if index >= len(expected):
+
+                diffs.append(
+                    f"+ {path}: "
+                    f"{current[index]!r}"
+                )
+
+            elif index >= len(current):
+
+                diffs.append(
+                    f"- {path}: "
+                    f"oczekiwano "
+                    f"{expected[index]!r}"
+                )
+
+            else:
+
+                diffs.extend(
+                    compare(
+                        expected[index],
+                        current[index],
+                        path,
+                    )
+                )
+
+        return diffs
+
+    if expected != current:
+
+        diffs.append(
+            f"! {prefix}: "
+            f"oczekiwano {expected!r}, "
+            f"obecnie {current!r}"
+        )
+
+    return diffs
+
+
+# ============================================================
+# BASELINE
+# ============================================================
+
+def load_baseline():
+    if not BASELINE_FILE.exists():
+        raise IntegrityError(
+            "Brak baseline. "
+            "Najpierw uruchom: "
+            "sudo t440p-integrity enroll"
+        )
+
+    try:
+        return json.loads(
+            BASELINE_FILE.read_text(
+                encoding="utf-8"
+            )
+        )
+
+    except json.JSONDecodeError as exc:
+        raise IntegrityError(
+            f"Baseline JSON jest uszkodzony: {exc}"
+        )
+
+
+def save_baseline(data):
+    BASE_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    os.chmod(
+        BASE_DIR,
+        0o700,
+    )
+
+    temporary = (
+        BASE_DIR
+        / "baseline.json.tmp"
+    )
+
+    temporary.write_text(
+        json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    os.chmod(
+        temporary,
+        0o600,
+    )
+
+    # Atomowa podmiana — nie zostawimy połowy JSON-a,
+    # jeśli coś jebnie w złym momencie.
+    os.replace(
+        temporary,
+        BASELINE_FILE,
+    )
+
+
+# ============================================================
+# ENROLL
+# ============================================================
+
+def enroll():
+    require_root()
+
+    try:
+        data = collect()
+
+    except Exception as exc:
+        print(
+            "✗ NIE zapisano baseline.",
+            file=sys.stderr,
+        )
+
+        print(
+            f"Błąd zbierania sprzętu: {exc}",
+            file=sys.stderr,
+        )
+
+        return 2
+
+    errors = validate_snapshot(data)
+
+    if errors:
+        print(
+            "✗ NIE zapisano baseline.",
+            file=sys.stderr,
+        )
+
+        print(
+            "Snapshot sprzętu jest niekompletny:",
+            file=sys.stderr,
+        )
+
+        for error in errors:
+            print(
+                f"  - {error}",
+                file=sys.stderr,
+            )
+
+        return 2
+
+    try:
+        save_baseline(data)
+
+    except Exception as exc:
+        print(
+            f"Nie udało się zapisać baseline: {exc}",
+            file=sys.stderr,
+        )
+
+        return 2
+
+    # Świadomie zaakceptowaliśmy obecny hardware,
+    # więc stary alert ma zniknąć.
+    clear_alert()
+
+    print(
+        "✓ Baseline zapisany"
+    )
+
+    print(
+        "SHA256:",
+        data["sha256"],
+    )
+
+    return 0
+
+
+# ============================================================
+# CHECK
+# ============================================================
+
+def check():
+    require_root()
+
+    try:
+        expected = load_baseline()
+
+        current = collect()
+
+        validation_errors = (
+            validate_snapshot(current)
+        )
+
+        if validation_errors:
+
+            message = (
+                "Nie udało się poprawnie "
+                "zebrać aktualnego sprzętu."
+            )
+
+            set_alert(message)
+
+            print(
+                "⚠ HARDWARE INTEGRITY CHECK ERROR\n"
+            )
+
+            for error in validation_errors:
+                print(
+                    f"- {error}"
+                )
+
+            return 2
+
+    except Exception as exc:
+
+        set_alert(
+            f"Integrity check error: {exc}"
+        )
+
+        print(
+            "⚠ HARDWARE INTEGRITY CHECK ERROR"
+        )
+
+        print(
+            str(exc)
+        )
+
+        return 2
+
+    diffs = compare(
+        expected,
+        current,
+    )
+
+    if not diffs:
+
+        clear_alert()
+
+        print(
+            "✓ Hardware integrity OK"
+        )
+
+        print(
+            "SHA256:",
+            current["sha256"],
+        )
+
+        return 0
+
+    set_alert(
+        "Hardware integrity failure detected."
+    )
+
+    print(
+        "⚠ HARDWARE INTEGRITY FAILURE\n"
+    )
+
+    for diff in diffs:
+        print(diff)
+
+    print(
+        "\nBaseline SHA256:",
+        expected.get("sha256"),
+    )
+
+    print(
+        "Current  SHA256:",
+        current.get("sha256"),
+    )
+
+    return 1
+
+
+# ============================================================
+# SHOW
+# ============================================================
+
+def show():
+    require_root()
+
+    try:
+        data = collect()
+
+    except Exception as exc:
+        print(
+            f"Błąd zbierania sprzętu: {exc}",
+            file=sys.stderr,
+        )
+
+        return 2
+
+    print(
+        json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+    return 0
+
+
+def show_baseline():
+    require_root()
+
+    try:
+        data = load_baseline()
+
+    except Exception as exc:
+        print(
+            str(exc),
+            file=sys.stderr,
+        )
+
+        return 2
+
+    print(
+        json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+    return 0
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="t440p-integrity",
+        description=(
+            "Hardware integrity checker "
+            "dla ThinkPada."
+        ),
+    )
+
+    sub = parser.add_subparsers(
+        dest="cmd",
+        required=True,
+    )
+
+    sub.add_parser(
+        "enroll",
+        aliases=["enrol"],
+        help="Zapisz aktualny hardware jako baseline.",
+    )
+
+    sub.add_parser(
+        "check",
+        help="Porównaj hardware z baseline.",
+    )
+
+    sub.add_parser(
+        "show",
+        help="Pokaż aktualny fingerprint.",
+    )
+
+    sub.add_parser(
+        "baseline",
+        help="Pokaż zapisany baseline.",
+    )
+
+    args = parser.parse_args()
+
+    if args.cmd in {
+        "enroll",
+        "enrol",
+    }:
+        return enroll()
+
+    if args.cmd == "check":
+        return check()
+
+    if args.cmd == "show":
+        return show()
+
+    if args.cmd == "baseline":
+        return show_baseline()
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(
+        main()
+    )

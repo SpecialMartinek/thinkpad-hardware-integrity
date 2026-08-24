@@ -1,0 +1,14 @@
+[Unit]
+Description=T440p Hardware Integrity Check
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/t440p-integrity check
+StandardOutput=journal
+StandardError=journal
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
