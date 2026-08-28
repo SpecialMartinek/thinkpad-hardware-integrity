@@ -9,14 +9,41 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-for cmd in python3 dmidecode lscpu lsblk lspci; do
+missing=0
+
+for cmd in python3 dmidecode lscpu lsblk lspci tpm_takeownership tpm_sealdata tpm_unsealdata; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Brakuje programu: $cmd"
-        echo "Na Arch Linux:"
-        echo "  sudo pacman -S dmidecode pciutils util-linux"
-        exit 1
+        missing=1
     fi
 done
+
+if ! python3 - <<'PY' >/dev/null 2>&1
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+PY
+then
+    echo "Brakuje modułu Python: cryptography"
+    missing=1
+fi
+
+if (( missing )); then
+    echo
+    echo "Wymagane na Arch Linux:"
+    echo "  sudo pacman -S dmidecode pciutils util-linux python-cryptography trousers"
+    echo "  + tpm-tools (TPM 1.2; zwykle AUR/Chaotic-AUR)"
+    exit 1
+fi
+
+if [[ ! -e /dev/tpm0 ]]; then
+    echo "Brak /dev/tpm0 — TPM nie jest dostępny."
+    exit 1
+fi
+
+TPM_MAJOR="$(cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null || true)"
+if [[ "$TPM_MAJOR" != "1" ]]; then
+    echo "Ta wersja nightly wymaga TPM 1.2. Wykryto: ${TPM_MAJOR:-nieznane}"
+    exit 1
+fi
 
 install -Dm755 \
     "$DIR/t440p-integrity" \
@@ -33,7 +60,18 @@ install -Dm644 \
 mkdir -p /var/lib/t440p-integrity
 chmod 700 /var/lib/t440p-integrity
 
+mkdir -p /run/t440p-integrity
+chmod 700 /run/t440p-integrity
+
 systemctl daemon-reload
+
+if systemctl cat tcsd.service >/dev/null 2>&1; then
+    systemctl enable --now tcsd.service
+else
+    echo "Nie znaleziono tcsd.service (pakiet trousers)."
+    exit 1
+fi
+
 systemctl enable t440p-integrity.service
 
 TARGET_USER="${SUDO_USER:-}"
@@ -57,8 +95,11 @@ HOOK
 fi
 
 echo
-echo "✓ T440p Integrity zainstalowany"
+echo "✓ T440p Integrity Nightly zainstalowany"
+echo "✓ TPM backend: 1.2 / TrouSerS / tpm-tools"
+echo "✓ Baseline: AES-256-GCM + klucz sealed w TPM"
 echo
-echo "Teraz wykonaj:"
+echo "Pierwsze uruchomienie po wyczyszczeniu TPM:"
+echo "  sudo t440p-integrity tpm-init"
 echo "  sudo t440p-integrity enroll"
 echo "  sudo t440p-integrity check"

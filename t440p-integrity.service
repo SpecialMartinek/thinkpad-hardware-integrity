@@ -1,6 +1,7 @@
 [Unit]
-Description=T440p Hardware Integrity Check
-After=local-fs.target
+Description=T440p Hardware Integrity Check (TPM 1.2)
+Wants=tcsd.service
+After=local-fs.target tcsd.service
 Before=display-manager.service
 
 [Service]

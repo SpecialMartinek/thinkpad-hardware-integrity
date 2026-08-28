@@ -2,13 +2,31 @@
 
 FLAG="/run/t440p-integrity-failed"
 
-if [[ -f "$FLAG" ]]; then
-    printf '\n'
+if [[ ! -f "$FLAG" ]]; then
+    exit 0
+fi
+
+KIND="$(sed -n '1p' "$FLAG" 2>/dev/null)"
+DETAIL="$(sed -n '2,$p' "$FLAG" 2>/dev/null)"
+
+printf '\n'
+
+if [[ "$KIND" == "CHECK_ERROR" ]]; then
+    printf '\033[1;31m╔══════════════════════════════════════════════════════╗\033[0m\n'
+    printf '\033[1;31m║        ⚠  HARDWARE INTEGRITY CHECK ERROR           ║\033[0m\n'
+    printf '\033[1;31m╚══════════════════════════════════════════════════════╝\033[0m\n'
+    printf '\033[1;33mNie udało się poprawnie wykonać kontroli integralności.\033[0m\n'
+    if [[ -n "$DETAIL" ]]; then
+        printf '%s\n' "$DETAIL"
+    fi
+else
+    # Legacy alert files i rzeczywiste zmiany hardware trafiają tutaj.
     printf '\033[1;31m╔══════════════════════════════════════════════════════╗\033[0m\n'
     printf '\033[1;31m║        ⚠  HARDWARE INTEGRITY FAILURE DETECTED      ║\033[0m\n'
     printf '\033[1;31m╚══════════════════════════════════════════════════════╝\033[0m\n'
     printf '\033[1;33mSprzęt różni się od zapisanego baseline.\033[0m\n'
-    printf 'Sprawdź szczegóły:\n'
-    printf '  \033[1msudo t440p-integrity check\033[0m\n'
-    printf '  \033[1mjournalctl -u t440p-integrity -b\033[0m\n\n'
 fi
+
+printf 'Sprawdź szczegóły:\n'
+printf '  \033[1msudo t440p-integrity check\033[0m\n'
+printf '  \033[1mjournalctl -u t440p-integrity -b\033[0m\n\n'

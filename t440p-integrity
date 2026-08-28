@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:
+    AESGCM = None
 
 
 BASE_DIR = Path("/var/lib/t440p-integrity")
-BASELINE_FILE = BASE_DIR / "baseline.json"
+BASELINE_FILE = BASE_DIR / "baseline.enc"
+LEGACY_BASELINE_FILE = BASE_DIR / "baseline.json"
+RUNTIME_DIR = Path("/run/t440p-integrity")
 ALERT_FILE = Path("/run/t440p-integrity-failed")
+TPM_SYSFS = Path("/sys/class/tpm/tpm0")
+TPM_DEVICE = Path("/dev/tpm0")
+AAD = b"t440p-integrity-baseline-v2"
+FORMAT_VERSION = 2
 
 
 class IntegrityError(Exception):
@@ -25,12 +39,9 @@ class IntegrityError(Exception):
 
 def command_env():
     env = os.environ.copy()
-
-    # Wszystkie parsery dostają angielski, przewidywalny output.
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["LANGUAGE"] = "C"
-
     return env
 
 
@@ -61,12 +72,39 @@ def run(cmd):
         )
 
 
+def run_checked(cmd):
+    try:
+        result = subprocess.run(
+            cmd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=command_env(),
+            check=False,
+        )
+    except FileNotFoundError:
+        raise IntegrityError(
+            f"Nie znaleziono programu: {cmd[0]}"
+        )
+
+    if result.returncode != 0:
+        detail = (
+            result.stderr.strip()
+            or result.stdout.strip()
+            or "brak szczegółów"
+        )
+        raise IntegrityError(
+            f"Polecenie {' '.join(cmd)} zakończyło się błędem "
+            f"{result.returncode}: {detail}"
+        )
+
+    return result.stdout.strip()
+
+
 def lines(cmd):
     text = run(cmd)
-
     if not text:
         return []
-
     return text.splitlines()
 
 
@@ -75,7 +113,6 @@ def read_sysfs(path):
         return Path(path).read_text(
             encoding="utf-8"
         ).strip()
-
     except Exception:
         return None
 
@@ -89,34 +126,269 @@ def require_root():
         sys.exit(2)
 
 
+def require_crypto():
+    if AESGCM is None:
+        raise IntegrityError(
+            "Brak modułu Python 'cryptography'. "
+            "Na Arch Linux zainstaluj: sudo pacman -S python-cryptography"
+        )
+
+
 # ============================================================
 # ALERT
 # ============================================================
 
-def set_alert(message):
+def set_alert(kind, message):
     try:
         ALERT_FILE.write_text(
-            message.rstrip() + "\n",
+            f"{kind}\n{message.rstrip()}\n",
             encoding="utf-8",
         )
-
-        os.chmod(
-            ALERT_FILE,
-            0o644,
-        )
-
+        os.chmod(ALERT_FILE, 0o644)
     except Exception:
         pass
 
 
 def clear_alert():
     try:
-        ALERT_FILE.unlink(
-            missing_ok=True
-        )
-
+        ALERT_FILE.unlink(missing_ok=True)
     except Exception:
         pass
+
+
+# ============================================================
+# TPM 1.2
+# ============================================================
+
+def tpm_state(name):
+    return read_sysfs(TPM_SYSFS / name)
+
+
+def tcsd_active():
+    if shutil.which("systemctl") is None:
+        return None
+
+    result = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "tcsd.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def ensure_tpm12(require_owned=True, require_tools=True):
+    if not TPM_DEVICE.exists():
+        raise IntegrityError("Brak /dev/tpm0.")
+
+    major = tpm_state("tpm_version_major")
+    if major != "1":
+        raise IntegrityError(
+            f"Ten backend wymaga TPM 1.2, wykryto wersję: {major or 'nieznaną'}"
+        )
+
+    if tpm_state("enabled") == "0":
+        raise IntegrityError("TPM jest wyłączony w firmware.")
+
+    if tpm_state("active") == "0":
+        raise IntegrityError("TPM jest nieaktywny w firmware.")
+
+    if require_tools:
+        needed = ["tpm_sealdata", "tpm_unsealdata"]
+        missing = [cmd for cmd in needed if shutil.which(cmd) is None]
+        if missing:
+            raise IntegrityError(
+                "Brak narzędzi TPM 1.2: " + ", ".join(missing)
+            )
+
+    active = tcsd_active()
+    if active is False:
+        raise IntegrityError(
+            "Usługa tcsd nie działa. Uruchom: "
+            "sudo systemctl enable --now tcsd.service"
+        )
+
+    if require_owned and tpm_state("owned") != "1":
+        raise IntegrityError(
+            "TPM nie ma ownera. Uruchom najpierw: "
+            "sudo t440p-integrity tpm-init"
+        )
+
+
+def make_runtime_dir():
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUNTIME_DIR, 0o700)
+
+
+def secure_temp_path(prefix):
+    make_runtime_dir()
+    fd, path = tempfile.mkstemp(prefix=prefix, dir=RUNTIME_DIR)
+    os.close(fd)
+    os.chmod(path, 0o600)
+    return Path(path)
+
+
+def tpm_seal_key(key):
+    ensure_tpm12(require_owned=True)
+
+    key_path = secure_temp_path("key-")
+    sealed_path = secure_temp_path("sealed-")
+
+    # tpm-tools nie nadpisuje istniejącego outfile.
+    sealed_path.unlink(missing_ok=True)
+
+    try:
+        key_path.write_bytes(key)
+        os.chmod(key_path, 0o600)
+
+        run_checked([
+            "tpm_sealdata",
+            "-z",
+            "-i", str(key_path),
+            "-o", str(sealed_path),
+        ])
+
+        if not sealed_path.exists():
+            raise IntegrityError(
+                "TPM nie utworzył sealed key blob."
+            )
+
+        sealed = sealed_path.read_bytes()
+        if not sealed:
+            raise IntegrityError(
+                "TPM utworzył pusty sealed key blob."
+            )
+
+        return sealed
+
+    finally:
+        key_path.unlink(missing_ok=True)
+        sealed_path.unlink(missing_ok=True)
+
+
+def tpm_unseal_key(sealed):
+    ensure_tpm12(require_owned=True)
+
+    sealed_path = secure_temp_path("sealed-in-")
+    key_path = secure_temp_path("key-out-")
+    key_path.unlink(missing_ok=True)
+
+    try:
+        sealed_path.write_bytes(sealed)
+        os.chmod(sealed_path, 0o600)
+
+        run_checked([
+            "tpm_unsealdata",
+            "-z",
+            "-i", str(sealed_path),
+            "-o", str(key_path),
+        ])
+
+        if not key_path.exists():
+            raise IntegrityError(
+                "TPM nie zwrócił klucza."
+            )
+
+        key = key_path.read_bytes()
+        if len(key) != 32:
+            raise IntegrityError(
+                f"TPM zwrócił nieprawidłowy klucz ({len(key)} B zamiast 32 B)."
+            )
+
+        return key
+
+    finally:
+        sealed_path.unlink(missing_ok=True)
+        key_path.unlink(missing_ok=True)
+
+
+def tpm_roundtrip_test():
+    test_key = os.urandom(32)
+    sealed = tpm_seal_key(test_key)
+    unsealed = tpm_unseal_key(sealed)
+
+    if not hashlib.sha256(test_key).digest() == hashlib.sha256(unsealed).digest():
+        raise IntegrityError(
+            "TPM seal/unseal zwrócił inny klucz."
+        )
+
+
+def tpm_init():
+    require_root()
+
+    try:
+        ensure_tpm12(require_owned=False, require_tools=False)
+
+        if shutil.which("tpm_takeownership") is None:
+            raise IntegrityError(
+                "Brak tpm_takeownership (pakiet tpm-tools)."
+            )
+
+        if shutil.which("tpm_sealdata") is None or shutil.which("tpm_unsealdata") is None:
+            raise IntegrityError(
+                "Brak tpm_sealdata/tpm_unsealdata (pakiet tpm-tools)."
+            )
+
+        owned = tpm_state("owned")
+
+        if owned == "0":
+            print("TPM 1.2 jest czysty — przejmuję ownership...")
+            print(
+                "SRK i owner auth będą ustawione na TSS well-known secret, "
+                "żeby bootowy check nie wymagał hasła."
+            )
+
+            run_checked([
+                "tpm_takeownership",
+                "-y",
+                "-z",
+            ])
+
+            if tpm_state("owned") != "1":
+                raise IntegrityError(
+                    "TakeOwnership zakończył się, ale sysfs nadal pokazuje owned=0."
+                )
+
+        elif owned == "1":
+            print("TPM 1.2 już ma ownera — sprawdzam, czy SRK działa z -z.")
+
+        else:
+            raise IntegrityError(
+                f"Nie udało się odczytać stanu ownership: {owned!r}"
+            )
+
+        print("Testuję TPM seal/unseal...")
+        tpm_roundtrip_test()
+        print("✓ TPM 1.2 gotowy")
+        print("✓ seal/unseal działa bez hasła")
+        return 0
+
+    except Exception as exc:
+        print(
+            f"✗ Inicjalizacja TPM nie powiodła się: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def tpm_status():
+    require_root()
+
+    print("TPM device:", str(TPM_DEVICE) if TPM_DEVICE.exists() else "brak")
+    print("TPM major:", tpm_state("tpm_version_major") or "?")
+    print("owned:", tpm_state("owned") or "?")
+    print("enabled:", tpm_state("enabled") or "?")
+    print("active:", tpm_state("active") or "?")
+
+    active = tcsd_active()
+    if active is None:
+        print("tcsd: nieznany")
+    else:
+        print("tcsd:", "active" if active else "inactive")
+
+    print("baseline.enc:", "jest" if BASELINE_FILE.exists() else "brak")
+    print("legacy baseline.json:", "jest" if LEGACY_BASELINE_FILE.exists() else "brak")
+    return 0
 
 
 # ============================================================
@@ -141,7 +413,6 @@ def collect_cpu():
             continue
 
         key, value = line.split(":", 1)
-
         key = key.strip()
         value = value.strip()
 
@@ -156,11 +427,7 @@ def collect_cpu():
 # ============================================================
 
 def collect_ram():
-    text = run([
-        "dmidecode",
-        "-t",
-        "memory",
-    ])
+    text = run(["dmidecode", "-t", "memory"])
 
     wanted = {
         "Size",
@@ -181,7 +448,6 @@ def collect_ram():
         line = raw.strip()
 
         if line == "Memory Device":
-
             if (
                 current
                 and current.get("Size")
@@ -192,14 +458,10 @@ def collect_ram():
             current = {}
             continue
 
-        if current is None:
-            continue
-
-        if ":" not in line:
+        if current is None or ":" not in line:
             continue
 
         key, value = line.split(":", 1)
-
         key = key.strip()
         value = value.strip()
 
@@ -229,11 +491,7 @@ def collect_ram():
 # ============================================================
 
 def boolish(value):
-    return str(value).lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    return str(value).lower() in {"1", "true", "yes"}
 
 
 def collect_disks():
@@ -247,47 +505,30 @@ def collect_disks():
     ])
 
     data = json.loads(raw)
-
     disks = []
 
     for disk in data.get("blockdevices", []):
         name = disk.get("name") or ""
         dtype = disk.get("type")
-        transport = (
-            disk.get("tran") or ""
-        ).lower()
+        transport = (disk.get("tran") or "").lower()
 
         if dtype != "disk":
             continue
-
-        # zram = RAM, nie fizyczny dysk.
         if name.startswith("zram"):
             continue
-
-        # Dyski USB / pendrive'y nie należą do
-        # integralności wnętrza laptopa.
         if transport == "usb":
             continue
-
         if boolish(disk.get("rm")):
             continue
-
         if boolish(disk.get("hotplug")):
             continue
 
         disks.append({
-            "model":
-                (disk.get("model") or "").strip(),
-
-            "serial":
-                (disk.get("serial") or "").strip(),
-
-            "size_bytes":
-                disk.get("size"),
+            "model": (disk.get("model") or "").strip(),
+            "serial": (disk.get("serial") or "").strip(),
+            "size_bytes": disk.get("size"),
         })
 
-    # /dev/sda i /dev/sdb mogą się zamienić kolejnością.
-    # Serial/model są stabilniejsze.
     disks.sort(
         key=lambda x: (
             x["serial"],
@@ -305,84 +546,32 @@ def collect_disks():
 
 def collect_system():
     result = {
-        "product_name":
-            read_sysfs(
-                "/sys/class/dmi/id/product_name"
-            ),
-
-        "product_version":
-            read_sysfs(
-                "/sys/class/dmi/id/product_version"
-            ),
-
-        "product_uuid":
-            read_sysfs(
-                "/sys/class/dmi/id/product_uuid"
-            ),
-
-        "product_serial":
-            read_sysfs(
-                "/sys/class/dmi/id/product_serial"
-            ),
-
-        "board_vendor":
-            read_sysfs(
-                "/sys/class/dmi/id/board_vendor"
-            ),
-
-        "board_name":
-            read_sysfs(
-                "/sys/class/dmi/id/board_name"
-            ),
-
-        "board_version":
-            read_sysfs(
-                "/sys/class/dmi/id/board_version"
-            ),
-
-        "board_serial":
-            read_sysfs(
-                "/sys/class/dmi/id/board_serial"
-            ),
-
-        "bios_vendor":
-            read_sysfs(
-                "/sys/class/dmi/id/bios_vendor"
-            ),
-
-        "bios_version":
-            read_sysfs(
-                "/sys/class/dmi/id/bios_version"
-            ),
-
-        "bios_date":
-            read_sysfs(
-                "/sys/class/dmi/id/bios_date"
-            ),
+        "product_name": read_sysfs("/sys/class/dmi/id/product_name"),
+        "product_version": read_sysfs("/sys/class/dmi/id/product_version"),
+        "product_uuid": read_sysfs("/sys/class/dmi/id/product_uuid"),
+        "product_serial": read_sysfs("/sys/class/dmi/id/product_serial"),
+        "board_vendor": read_sysfs("/sys/class/dmi/id/board_vendor"),
+        "board_name": read_sysfs("/sys/class/dmi/id/board_name"),
+        "board_version": read_sysfs("/sys/class/dmi/id/board_version"),
+        "board_serial": read_sysfs("/sys/class/dmi/id/board_serial"),
+        "bios_vendor": read_sysfs("/sys/class/dmi/id/bios_vendor"),
+        "bios_version": read_sysfs("/sys/class/dmi/id/bios_version"),
+        "bios_date": read_sysfs("/sys/class/dmi/id/bios_date"),
     }
 
-    # EC ThinkPada.
-    #
-    # Nie traktujemy błędu dmesg jako krytycznego,
-    # bo niektóre systemy blokują odczyt.
     try:
         dmesg = run(["dmesg"])
-
         result["thinkpad_bios_ec"] = None
 
         for line in dmesg.splitlines():
-
             if (
                 "thinkpad_acpi:" in line
                 and "ThinkPad BIOS" in line
                 and ", EC " in line
             ):
                 result["thinkpad_bios_ec"] = (
-                    line
-                    .split("thinkpad_acpi:", 1)[1]
-                    .strip()
+                    line.split("thinkpad_acpi:", 1)[1].strip()
                 )
-
                 break
 
     except IntegrityError:
@@ -396,24 +585,12 @@ def collect_system():
 # ============================================================
 
 def collect_pci():
-    """
-    Bierzemy wyłącznie NUMERYCZNE ID sprzętu.
-
-    Nie zapisujemy:
-    - Kernel driver in use
-    - Kernel modules
-    - nazw z pci.ids
-
-    Dzięki temu aktualizacja kernela albo pci.ids
-    nie powinna wywołać fałszywego alarmu.
-    """
-
     interesting_classes = {
-        "0200",  # Ethernet
-        "0280",  # Network controller / Wi-Fi
-        "0300",  # VGA
-        "0302",  # 3D controller
-        "0403",  # Audio
+        "0200",
+        "0280",
+        "0300",
+        "0302",
+        "0403",
     }
 
     result = []
@@ -426,24 +603,12 @@ def collect_pci():
         r"(?:\s+\(rev\s+([0-9a-fA-F]{2})\))?"
     )
 
-    for line in lines([
-        "lspci",
-        "-D",
-        "-n",
-    ]):
+    for line in lines(["lspci", "-D", "-n"]):
         match = pattern.match(line)
-
         if not match:
             continue
 
-        (
-            slot,
-            class_id,
-            vendor_id,
-            device_id,
-            revision,
-        ) = match.groups()
-
+        slot, class_id, vendor_id, device_id, revision = match.groups()
         class_id = class_id.lower()
 
         if class_id not in interesting_classes:
@@ -454,10 +619,7 @@ def collect_pci():
             "class": class_id,
             "vendor": vendor_id.lower(),
             "device": device_id.lower(),
-            "revision":
-                revision.lower()
-                if revision
-                else None,
+            "revision": revision.lower() if revision else None,
         })
 
     result.sort(
@@ -492,10 +654,7 @@ def collect():
         separators=(",", ":"),
     ).encode("utf-8")
 
-    data["sha256"] = hashlib.sha256(
-        raw
-    ).hexdigest()
-
+    data["sha256"] = hashlib.sha256(raw).hexdigest()
     return data
 
 
@@ -507,44 +666,28 @@ def validate_snapshot(data):
     errors = []
 
     if not data.get("cpu"):
-        errors.append(
-            "Nie udało się zebrać danych CPU."
-        )
+        errors.append("Nie udało się zebrać danych CPU.")
 
     if not data.get("ram"):
-        errors.append(
-            "Nie wykryto żadnego modułu RAM."
-        )
+        errors.append("Nie wykryto żadnego modułu RAM.")
 
     if not data.get("disks"):
-        errors.append(
-            "Nie wykryto żadnego wewnętrznego dysku."
-        )
+        errors.append("Nie wykryto żadnego wewnętrznego dysku.")
 
     system = data.get("system") or {}
 
     if not system.get("product_name"):
-        errors.append(
-            "Brak DMI product_name."
-        )
+        errors.append("Brak DMI product_name.")
 
     if not system.get("product_uuid"):
-        errors.append(
-            "Brak DMI product_uuid."
-        )
+        errors.append("Brak DMI product_uuid.")
 
-    for index, dimm in enumerate(
-        data.get("ram", [])
-    ):
+    for index, dimm in enumerate(data.get("ram", [])):
         if not dimm.get("Size"):
-            errors.append(
-                f"RAM[{index}] nie ma pola Size."
-            )
+            errors.append(f"RAM[{index}] nie ma pola Size.")
 
         if not dimm.get("Locator"):
-            errors.append(
-                f"RAM[{index}] nie ma Locator."
-            )
+            errors.append(f"RAM[{index}] nie ma Locator.")
 
     return errors
 
@@ -553,174 +696,195 @@ def validate_snapshot(data):
 # PORÓWNYWANIE
 # ============================================================
 
-def compare(
-    expected,
-    current,
-    prefix="",
-):
+def compare(expected, current, prefix=""):
     diffs = []
 
-    if (
-        isinstance(expected, dict)
-        and isinstance(current, dict)
-    ):
-        keys = sorted(
-            set(expected)
-            | set(current)
-        )
+    if isinstance(expected, dict) and isinstance(current, dict):
+        keys = sorted(set(expected) | set(current))
 
         for key in keys:
-
             if key == "sha256":
                 continue
 
-            path = (
-                f"{prefix}.{key}"
-                if prefix
-                else key
-            )
+            path = f"{prefix}.{key}" if prefix else key
 
             if key not in expected:
-
-                diffs.append(
-                    f"+ {path}: "
-                    f"{current[key]!r}"
-                )
-
+                diffs.append(f"+ {path}: {current[key]!r}")
             elif key not in current:
-
-                diffs.append(
-                    f"- {path}: "
-                    f"oczekiwano "
-                    f"{expected[key]!r}"
-                )
-
+                diffs.append(f"- {path}: oczekiwano {expected[key]!r}")
             else:
-
-                diffs.extend(
-                    compare(
-                        expected[key],
-                        current[key],
-                        path,
-                    )
-                )
+                diffs.extend(compare(expected[key], current[key], path))
 
         return diffs
 
-    if (
-        isinstance(expected, list)
-        and isinstance(current, list)
-    ):
-        count = max(
-            len(expected),
-            len(current),
-        )
+    if isinstance(expected, list) and isinstance(current, list):
+        count = max(len(expected), len(current))
 
         for index in range(count):
-
-            path = (
-                f"{prefix}[{index}]"
-            )
+            path = f"{prefix}[{index}]"
 
             if index >= len(expected):
-
-                diffs.append(
-                    f"+ {path}: "
-                    f"{current[index]!r}"
-                )
-
+                diffs.append(f"+ {path}: {current[index]!r}")
             elif index >= len(current):
-
-                diffs.append(
-                    f"- {path}: "
-                    f"oczekiwano "
-                    f"{expected[index]!r}"
-                )
-
+                diffs.append(f"- {path}: oczekiwano {expected[index]!r}")
             else:
-
-                diffs.extend(
-                    compare(
-                        expected[index],
-                        current[index],
-                        path,
-                    )
-                )
+                diffs.extend(compare(expected[index], current[index], path))
 
         return diffs
 
     if expected != current:
-
         diffs.append(
-            f"! {prefix}: "
-            f"oczekiwano {expected!r}, "
-            f"obecnie {current!r}"
+            f"! {prefix}: oczekiwano {expected!r}, obecnie {current!r}"
         )
 
     return diffs
 
 
 # ============================================================
-# BASELINE
+# ZASZYFROWANY BASELINE
 # ============================================================
+
+def encrypt_baseline(data):
+    require_crypto()
+    ensure_tpm12(require_owned=True)
+
+    key = os.urandom(32)
+    nonce = os.urandom(12)
+
+    plaintext = json.dumps(
+        data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    ciphertext = AESGCM(key).encrypt(
+        nonce,
+        plaintext,
+        AAD,
+    )
+
+    sealed_key = tpm_seal_key(key)
+
+    return {
+        "format": FORMAT_VERSION,
+        "cipher": "AES-256-GCM",
+        "tpm": "1.2-SRK",
+        "aad": AAD.decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "sealed_key": base64.b64encode(sealed_key).decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+    }
+
+
+def decrypt_baseline(envelope):
+    require_crypto()
+    ensure_tpm12(require_owned=True)
+
+    if envelope.get("format") != FORMAT_VERSION:
+        raise IntegrityError(
+            f"Nieobsługiwany format baseline: {envelope.get('format')!r}"
+        )
+
+    if envelope.get("cipher") != "AES-256-GCM":
+        raise IntegrityError(
+            f"Nieobsługiwany cipher: {envelope.get('cipher')!r}"
+        )
+
+    if envelope.get("tpm") != "1.2-SRK":
+        raise IntegrityError(
+            f"Nieobsługiwany backend TPM: {envelope.get('tpm')!r}"
+        )
+
+    if envelope.get("aad") != AAD.decode("ascii"):
+        raise IntegrityError("Nieprawidłowy identyfikator AAD baseline.")
+
+    try:
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        sealed_key = base64.b64decode(envelope["sealed_key"], validate=True)
+        ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
+    except (KeyError, ValueError) as exc:
+        raise IntegrityError(
+            f"Uszkodzony format baseline.enc: {exc}"
+        )
+
+    if len(nonce) != 12:
+        raise IntegrityError(
+            f"Nieprawidłowy nonce AES-GCM: {len(nonce)} B."
+        )
+
+    key = tpm_unseal_key(sealed_key)
+
+    try:
+        plaintext = AESGCM(key).decrypt(
+            nonce,
+            ciphertext,
+            AAD,
+        )
+    except Exception as exc:
+        raise IntegrityError(
+            "Nie udało się uwierzytelnić/odszyfrować baseline.enc. "
+            "Plik jest uszkodzony, zmodyfikowany albo klucz TPM nie pasuje."
+        ) from exc
+
+    try:
+        return json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise IntegrityError(
+            f"Odszyfrowany baseline jest uszkodzony: {exc}"
+        )
+
 
 def load_baseline():
     if not BASELINE_FILE.exists():
+        if LEGACY_BASELINE_FILE.exists():
+            raise IntegrityError(
+                "Wykryto stary jawny baseline.json, ale brak baseline.enc. "
+                "Uruchom: sudo t440p-integrity enroll"
+            )
+
         raise IntegrityError(
-            "Brak baseline. "
-            "Najpierw uruchom: "
+            "Brak baseline. Najpierw uruchom: "
             "sudo t440p-integrity enroll"
         )
 
     try:
-        return json.loads(
-            BASELINE_FILE.read_text(
-                encoding="utf-8"
-            )
+        envelope = json.loads(
+            BASELINE_FILE.read_text(encoding="utf-8")
         )
-
     except json.JSONDecodeError as exc:
         raise IntegrityError(
-            f"Baseline JSON jest uszkodzony: {exc}"
+            f"baseline.enc ma uszkodzoną otoczkę JSON: {exc}"
         )
+
+    return decrypt_baseline(envelope)
 
 
 def save_baseline(data):
-    BASE_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(BASE_DIR, 0o700)
 
-    os.chmod(
-        BASE_DIR,
-        0o700,
-    )
+    envelope = encrypt_baseline(data)
 
-    temporary = (
-        BASE_DIR
-        / "baseline.json.tmp"
-    )
+    temporary = BASE_DIR / "baseline.enc.tmp"
 
     temporary.write_text(
         json.dumps(
-            data,
+            envelope,
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
+    os.chmod(temporary, 0o600)
 
-    os.chmod(
-        temporary,
-        0o600,
-    )
+    os.replace(temporary, BASELINE_FILE)
+    os.chmod(BASELINE_FILE, 0o600)
 
-    # Atomowa podmiana — nie zostawimy połowy JSON-a,
-    # jeśli coś jebnie w złym momencie.
-    os.replace(
-        temporary,
-        BASELINE_FILE,
-    )
+    # Po poprawnym, atomowym zapisie zaszyfrowanego baseline
+    # usuwamy legacy plaintext. Nie robimy "secure erase" — na SSD
+    # nie można tego wiarygodnie zagwarantować zwykłym unlink().
+    LEGACY_BASELINE_FILE.unlink(missing_ok=True)
 
 
 # ============================================================
@@ -731,66 +895,42 @@ def enroll():
     require_root()
 
     try:
+        ensure_tpm12(require_owned=True)
+        require_crypto()
         data = collect()
 
     except Exception as exc:
-        print(
-            "✗ NIE zapisano baseline.",
-            file=sys.stderr,
-        )
-
-        print(
-            f"Błąd zbierania sprzętu: {exc}",
-            file=sys.stderr,
-        )
-
+        print("✗ NIE zapisano baseline.", file=sys.stderr)
+        print(f"Błąd przygotowania: {exc}", file=sys.stderr)
         return 2
 
     errors = validate_snapshot(data)
 
     if errors:
-        print(
-            "✗ NIE zapisano baseline.",
-            file=sys.stderr,
-        )
-
-        print(
-            "Snapshot sprzętu jest niekompletny:",
-            file=sys.stderr,
-        )
+        print("✗ NIE zapisano baseline.", file=sys.stderr)
+        print("Snapshot sprzętu jest niekompletny:", file=sys.stderr)
 
         for error in errors:
-            print(
-                f"  - {error}",
-                file=sys.stderr,
-            )
+            print(f"  - {error}", file=sys.stderr)
 
         return 2
 
     try:
         save_baseline(data)
-
     except Exception as exc:
         print(
-            f"Nie udało się zapisać baseline: {exc}",
+            f"Nie udało się zapisać zaszyfrowanego baseline: {exc}",
             file=sys.stderr,
         )
-
         return 2
 
-    # Świadomie zaakceptowaliśmy obecny hardware,
-    # więc stary alert ma zniknąć.
     clear_alert()
 
-    print(
-        "✓ Baseline zapisany"
-    )
-
-    print(
-        "SHA256:",
-        data["sha256"],
-    )
-
+    print("✓ Zaszyfrowany baseline zapisany")
+    print("Plik:", BASELINE_FILE)
+    print("Cipher: AES-256-GCM")
+    print("Klucz: sealed w TPM 1.2")
+    print("SHA256:", data["sha256"])
     return 0
 
 
@@ -803,90 +943,46 @@ def check():
 
     try:
         expected = load_baseline()
-
         current = collect()
 
-        validation_errors = (
-            validate_snapshot(current)
-        )
+        validation_errors = validate_snapshot(current)
 
         if validation_errors:
+            message = "Nie udało się poprawnie zebrać aktualnego sprzętu."
+            set_alert("CHECK_ERROR", message)
 
-            message = (
-                "Nie udało się poprawnie "
-                "zebrać aktualnego sprzętu."
-            )
-
-            set_alert(message)
-
-            print(
-                "⚠ HARDWARE INTEGRITY CHECK ERROR\n"
-            )
-
+            print("⚠ HARDWARE INTEGRITY CHECK ERROR\n")
             for error in validation_errors:
-                print(
-                    f"- {error}"
-                )
+                print(f"- {error}")
 
             return 2
 
     except Exception as exc:
-
-        set_alert(
-            f"Integrity check error: {exc}"
-        )
-
-        print(
-            "⚠ HARDWARE INTEGRITY CHECK ERROR"
-        )
-
-        print(
-            str(exc)
-        )
-
+        set_alert("CHECK_ERROR", f"Integrity check error: {exc}")
+        print("⚠ HARDWARE INTEGRITY CHECK ERROR")
+        print(str(exc))
         return 2
 
-    diffs = compare(
-        expected,
-        current,
-    )
+    diffs = compare(expected, current)
 
     if not diffs:
-
         clear_alert()
-
-        print(
-            "✓ Hardware integrity OK"
-        )
-
-        print(
-            "SHA256:",
-            current["sha256"],
-        )
-
+        print("✓ Hardware integrity OK")
+        print("SHA256:", current["sha256"])
         return 0
 
     set_alert(
+        "HARDWARE_FAILURE",
         "Hardware integrity failure detected."
     )
 
-    print(
-        "⚠ HARDWARE INTEGRITY FAILURE\n"
-    )
+    print("⚠ HARDWARE INTEGRITY FAILURE\n")
 
     for diff in diffs:
         print(diff)
 
-    print(
-        "\nBaseline SHA256:",
-        expected.get("sha256"),
-    )
-
-    print(
-        "Current  SHA256:",
-        current.get("sha256"),
-    )
-
+    print("\nBaseline SHA256:", expected.get("sha256"))
+    print("Current  SHA256:", current.get("sha256"))
     return 1
 
 
@@ -899,23 +995,14 @@ def show():
 
     try:
         data = collect()
-
     except Exception as exc:
         print(
             f"Błąd zbierania sprzętu: {exc}",
             file=sys.stderr,
         )
-
         return 2
 
-    print(
-        json.dumps(
-            data,
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-
+    print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -924,23 +1011,11 @@ def show_baseline():
 
     try:
         data = load_baseline()
-
     except Exception as exc:
-        print(
-            str(exc),
-            file=sys.stderr,
-        )
-
+        print(str(exc), file=sys.stderr)
         return 2
 
-    print(
-        json.dumps(
-            data,
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-
+    print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -952,25 +1027,32 @@ def main():
     parser = argparse.ArgumentParser(
         prog="t440p-integrity",
         description=(
-            "Hardware integrity checker "
-            "dla ThinkPada."
+            "Hardware integrity checker dla ThinkPada "
+            "z TPM 1.2-backed encrypted baseline."
         ),
     )
 
-    sub = parser.add_subparsers(
-        dest="cmd",
-        required=True,
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser(
+        "tpm-init",
+        help="Przejmij czysty TPM 1.2 i przetestuj seal/unseal.",
+    )
+
+    sub.add_parser(
+        "tpm-status",
+        help="Pokaż stan TPM i baseline.",
     )
 
     sub.add_parser(
         "enroll",
         aliases=["enrol"],
-        help="Zapisz aktualny hardware jako baseline.",
+        help="Zapisz aktualny hardware jako zaszyfrowany baseline.",
     )
 
     sub.add_parser(
         "check",
-        help="Porównaj hardware z baseline.",
+        help="Odszyfruj baseline przez TPM i porównaj hardware.",
     )
 
     sub.add_parser(
@@ -980,15 +1062,18 @@ def main():
 
     sub.add_parser(
         "baseline",
-        help="Pokaż zapisany baseline.",
+        help="Odszyfruj przez TPM i pokaż zapisany baseline.",
     )
 
     args = parser.parse_args()
 
-    if args.cmd in {
-        "enroll",
-        "enrol",
-    }:
+    if args.cmd == "tpm-init":
+        return tpm_init()
+
+    if args.cmd == "tpm-status":
+        return tpm_status()
+
+    if args.cmd in {"enroll", "enrol"}:
         return enroll()
 
     if args.cmd == "check":
@@ -1004,6 +1089,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(
-        main()
-    )
+    sys.exit(main())
